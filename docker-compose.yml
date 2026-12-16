@@ -1,7 +1,10 @@
 services:
   gotyoubro:
-    build: .
-    image: gotyoubro:latest
+    # Built by GitHub Actions (.github/workflows/docker-images.yml). Pin a version to roll back:
+    #   IMAGE_TAG=sha-xxxxxxx docker compose up -d
+    # To build locally instead: docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    image: ghcr.io/samanfekri/gotyoubro-gotyoubro:${IMAGE_TAG:-latest}
+    pull_policy: always
     container_name: gotyoubro
     restart: unless-stopped
     env_file: .env
@@ -35,6 +38,7 @@ services:
   # and set TELEGRAM_API_ROOT=http://telegram-bot-api:8081 in .env.
   telegram-bot-api:
     image: aiogram/telegram-bot-api:latest
+    pull_policy: always
     container_name: gotyoubro-telegram-bot-api
     profiles: ["local-bot-api"]
     restart: unless-stopped

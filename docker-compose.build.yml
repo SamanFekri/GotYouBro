@@ -1,0 +1,10 @@
+# Optional: build the image locally instead of pulling it from GHCR.
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  gotyoubro:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # A local tag, so a local build never overwrites the pulled GHCR image.
+    image: gotyoubro:local
+    pull_policy: build

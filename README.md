@@ -316,11 +316,25 @@ GotYouBro sets the bot's command list and the **Open** menu button automatically
 
 ## 2. Run with Docker Compose
 
+The image is built by GitHub Actions on every push to `main` and published to GitHub Container Registry as `ghcr.io/<owner>/<repo>-gotyoubro` (tags `latest` and `sha-<commit>`). The server only pulls and runs it, nothing is built there.
+
+Only `docker-compose.yml` and `.env` are needed on the server:
+
 ```bash
 git clone https://github.com/<you>/GotYouBro.git
 cd GotYouBro
 cp .env.example .env
 ```
+
+If you forked the repo, change the `image:` in `docker-compose.yml` to your own `ghcr.io/<owner>/<repo>-gotyoubro` (lowercase).
+
+**One-time login (private repositories).** Create a GitHub personal access token (classic) with the `read:packages` scope, then on the server:
+
+```bash
+echo <token> | docker login ghcr.io -u <github-username> --password-stdin
+```
+
+Docker stores the login, so this is needed only once. Public images need no login.
 
 Edit `.env` and set at least:
 
@@ -335,13 +349,27 @@ TRUST_PROXY=true   # when behind a reverse proxy
 Start it:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 docker compose logs -f
 ```
 
+`docker compose up -d` always pulls the latest image first (`pull_policy: always`).
+
 The SQLite database is saved in `./data` (mounted at `/app/data`). The app runs as the non-root `node` user (uid 1000). On start, the container makes `./data` writable for that user, so a root-owned folder is fine.
 
-The container includes a health check on `/ready`. To upgrade: `git pull && docker compose up -d --build`. Database migrations run automatically on startup.
+The container includes a health check on `/ready`. Database migrations run automatically on startup.
+
+**Deploy / upgrade:** once the GitHub Actions run for your commit has finished, run `docker compose up -d` on the server. It pulls the new `latest` image and recreates the container.
+
+**Roll back:** run a previous build by its tag (listed under the repository's *Packages* on GitHub, or in the Actions log):
+
+```bash
+IMAGE_TAG=sha-xxxxxxx docker compose up -d
+```
+
+Run plain `docker compose up -d` to go back to `latest`. Rolling back across a database migration isn't supported: migrations only move forward.
+
+**Build locally instead** (no GHCR): `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 ## 3. Put it behind HTTPS
 
@@ -420,7 +448,7 @@ The default max backup size is **1.5 GB**, but the official Bot API rejects file
 4. Start both containers:
 
    ```bash
-   docker compose --profile local-bot-api up -d --build
+   docker compose --profile local-bot-api up -d
    ```
 
 When `TELEGRAM_API_ROOT` is set, the Telegram cap rises to 2000 MB automatically, so the 1.5 GB default applies. Temporary uploads are stored in `./data/tmp` while they're delivered, so leave enough free disk for `BACKUP_CONCURRENCY` × max backup size. A 1.5 GB upload can take a few minutes to reach Telegram, and `?wait=true` waits up to `BACKUP_WAIT_TIMEOUT_SECONDS` (default 600).
