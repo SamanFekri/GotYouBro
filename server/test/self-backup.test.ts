@@ -72,6 +72,36 @@ describe('GotYouBro database backup to the admin', () => {
     expect(svc.isDue()).toBe(false);
   });
 
+  it('never runs two backups at once and reports when it is idle', async () => {
+    const admin = createUser(h, ADMIN_TELEGRAM_ID);
+    await call('PUT', '/self-backup', admin, { enabled: true, intervalHours: 1 });
+    const svc = h.ctx.selfBackup;
+
+    // Hold the upload so the first run stays in flight.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const original = h.telegram.sendDocument.bind(h.telegram);
+    h.telegram.sendDocument = async (...args) => {
+      await gate;
+      return original(...args);
+    };
+
+    const first = svc.run('schedule');
+    const second = svc.run('manual'); // joins the running backup instead of starting another
+    expect(second).toBe(first);
+    expect(svc.isDue()).toBe(false); // the scheduler won't start one either
+    let idle = false;
+    const onIdle = svc.onIdle().then(() => (idle = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(idle).toBe(false);
+
+    release();
+    await Promise.all([first, onIdle]);
+    expect(idle).toBe(true);
+    expect(h.telegram.documents).toHaveLength(1);
+    await expect(svc.onIdle()).resolves.toBeUndefined();
+  });
+
   it('records failures and tells the admin', async () => {
     const admin = createUser(h, ADMIN_TELEGRAM_ID);
     await call('PUT', '/self-backup', admin, { enabled: true, intervalHours: 24 });

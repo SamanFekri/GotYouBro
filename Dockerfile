@@ -30,6 +30,11 @@ RUN node -e "const f='package.json',p=require('./'+f);p.workspaces=['server'];re
 
 # ---------- Runtime: Node.js + SQLite, nothing else ----------
 FROM node:22-bookworm-slim
+# tini runs as PID 1: it forwards signals to Node and reaps orphaned processes. Node only reaps the
+# children it spawns itself, so as PID 1 every orphan in the container (health checks killed on
+# timeout, `docker exec` leftovers) would stay a zombie forever.
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
+  && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=6969 \
@@ -49,10 +54,13 @@ RUN mkdir -p /app/data && chown -R node:node /app/data
 VOLUME ["/app/data"]
 EXPOSE 6969
 
+# Exec form (no /bin/sh wrapper): when a shell-form check times out Docker kills the shell, and its
+# `node` child is orphaned into the container. The check also gives up on its own after 4s, before
+# Docker's 5s timeout, so Docker never has to kill it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||6969)+'/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||6969)+'/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 
 WORKDIR /app/server
-# The entrypoint fixes /app/data ownership, then runs the app as the non-root `node` user.
-ENTRYPOINT ["docker-entrypoint.sh"]
+# tini (PID 1) → the entrypoint fixes /app/data ownership, then execs the app as the non-root `node` user.
+ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
 CMD ["node", "dist/index.js"]

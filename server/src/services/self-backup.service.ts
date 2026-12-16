@@ -120,6 +120,11 @@ export class SelfBackupService {
     return this.running;
   }
 
+  /** Resolves once no run is in progress (used for graceful shutdown); never rejects. */
+  onIdle(): Promise<void> {
+    return this.running ? this.running.then(() => undefined, () => undefined) : Promise.resolve();
+  }
+
   private nextRunTime(config: StoredConfig, state: StoredState): number {
     // Never run yet → due now; afterwards every intervalHours after the last attempt.
     return state.lastRunAt ? new Date(state.lastRunAt).getTime() + config.intervalHours * HOUR_MS : this.now().getTime();

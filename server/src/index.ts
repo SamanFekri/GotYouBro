@@ -6,11 +6,16 @@ import { loadConfig } from './config/index.js';
 import { createContext } from './context.js';
 import { openDatabase, runMigrations } from './database/client.js';
 import { createLogger } from './lib/logger.js';
+import { startProcessWatchdog } from './lib/process-diagnostics.js';
 import { DisabledGateway, TelegrafGateway, type TelegramGateway } from './telegram/gateway.js';
+
+/** Below docker-compose's stop_grace_period (30s). */
+const SHUTDOWN_TIMEOUT_MS = 25_000;
 
 async function main() {
   const config = loadConfig();
   const logger = createLogger(config);
+  const stopProcessWatchdog = startProcessWatchdog(logger);
 
   const db = openDatabase(config.databaseFile);
   runMigrations(db);
@@ -71,18 +76,29 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down');
-    const force = setTimeout(() => process.exit(1), 30_000);
+    // Must fire before Docker's stop_grace_period (30s) ends in SIGKILL, so the exit is ours.
+    const force = setTimeout(() => {
+      logger.error({ queue: ctx.backupQueue.size, selfBackupRunning: ctx.selfBackup.status().running }, 'Shutdown timed out, forcing exit');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
     force.unref();
+    let exitCode = 0;
     try {
       bot?.stop(signal);
       ctx.healthMonitor.stop();
       ctx.selfBackupScheduler.stop();
       ctx.limiter.stopSweeping();
+      stopProcessWatchdog();
       await app.close();
-      await ctx.backupQueue.onIdle();
+      // Let in-flight deliveries and a running database backup finish before closing SQLite.
+      await Promise.all([ctx.backupQueue.onIdle(), ctx.selfBackup.onIdle()]);
       db.$client.close();
+      logger.info('Shutdown complete');
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, 'Shutdown failed');
     } finally {
-      process.exit(0);
+      process.exit(exitCode);
     }
   };
   process.once('SIGINT', () => void shutdown('SIGINT'));

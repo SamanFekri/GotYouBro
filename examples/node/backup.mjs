@@ -12,6 +12,9 @@
 //   node backup.mjs file     ./uploads.tar
 //
 // Options: --name <prefix>  --part-size-mb <n>  --keep (keep the local parts)
+//          --timeout <seconds> (give up on a dump that takes longer; default: no limit)
+// The dump tool is always stopped and reaped before this script exits: on success, on failure,
+// on timeout and on SIGINT/SIGTERM. Exit codes: 0 ok, 1 failed, 130/143 interrupted.
 // Env:     GOTYOUBRO_URL, GOTYOUBRO_TOKEN
 // Requires the matching CLI tool: sqlite3, mysqldump, pg_dump or mongodump.
 
@@ -97,8 +100,38 @@ function mysqlArgs(target, workDir) {
   return [...args, '--databases', database];
 }
 
+// ---------------------------------------------------------------- child processes
+
+/** Dump tools that are still running; stopChildren() terminates and reaps them. */
+const children = new Set();
+const KILL_GRACE_MS = 5000;
+
+function track(child) {
+  children.add(child);
+  child.once('exit', () => children.delete(child));
+  return child;
+}
+
+/** SIGTERM every child still running, SIGKILL after a grace period, and wait until each has exited. */
+function stopChildren() {
+  return Promise.all(
+    [...children].map(
+      (child) =>
+        new Promise((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          const force = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+          child.once('exit', () => {
+            clearTimeout(force);
+            resolve();
+          });
+          child.kill('SIGTERM');
+        }),
+    ),
+  );
+}
+
 function spawnDump(command, args, env = process.env) {
-  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'inherit'], env });
+  const child = track(spawn(command, args, { stdio: ['ignore', 'pipe', 'inherit'], env }));
   const exited = new Promise((resolve, reject) => {
     child.on('error', (err) => reject(new Error(`Cannot run ${command}: ${err.message}`)));
     child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exited with code ${code}`))));
@@ -108,7 +141,7 @@ function spawnDump(command, args, env = process.env) {
 
 function run(command, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'inherit' });
+    const child = track(spawn(command, args, { stdio: 'inherit' }));
     child.on('error', (err) => reject(new Error(`Cannot run ${command}: ${err.message}`)));
     child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exited with code ${code}`))));
   });
@@ -235,6 +268,7 @@ async function main() {
       name: { type: 'string' },
       'part-size-mb': { type: 'string' },
       keep: { type: 'boolean', default: false },
+      timeout: { type: 'string' },
     },
   });
   const [type, target] = positionals;
@@ -246,7 +280,10 @@ async function main() {
 
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const prefix = values.name ?? (type === 'file' ? 'file' : type);
+  const timeoutMs = values.timeout ? Number(values.timeout) * 1000 : 0;
+  if (!(timeoutMs >= 0)) throw new Error('--timeout must be a number of seconds');
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gotyoubro-'));
+  cleanupDir = values.keep ? null : workDir;
 
   try {
     // 1. Dump → gzip → parts
@@ -260,7 +297,10 @@ async function main() {
 
     console.log(`Dumping ${type} → ${baseName} (parts of ${(partSize / MB).toFixed(1)} MB)`);
     const writer = new PartWriter(workDir, baseName, partSize);
-    await Promise.all([pipeline(await source.stream, createGzip({ level: 9 }), writer), source.exited]);
+    const dump = (async () => {
+      await Promise.all([pipeline(await source.stream, createGzip({ level: 9 }), writer), source.exited]);
+    })();
+    await withTimeout(dump, timeoutMs, `The dump took longer than ${values.timeout}s`);
     if (writer.total === 0) throw new Error('The dump is empty');
 
     // 2. One part → upload as a plain .gz file. Several parts → parts + manifest.
@@ -296,8 +336,31 @@ async function main() {
     console.log(`Done: ${(writer.total / MB).toFixed(1)} MB in ${uploads.length} file(s).`);
     if (values.keep) console.log(`Local copy kept in ${workDir}`);
   } finally {
+    // After a failure or timeout the dump tool may still be running: stop it before cleaning up.
+    await stopChildren();
     if (!values.keep) fs.rmSync(workDir, { recursive: true, force: true });
   }
+}
+
+function withTimeout(promise, ms, message) {
+  if (!ms) return promise;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Work folder to delete if we're interrupted (null with --keep). */
+let cleanupDir = null;
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, async () => {
+    console.error(`Received ${signal}: stopping the dump and cleaning up…`);
+    await stopChildren();
+    if (cleanupDir) fs.rmSync(cleanupDir, { recursive: true, force: true });
+    process.exit(128 + os.constants.signals[signal]);
+  });
 }
 
 main().catch((err) => {

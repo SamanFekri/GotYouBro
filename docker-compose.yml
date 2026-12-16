@@ -20,6 +20,8 @@ services:
       telegram-bot-api:
         condition: service_started
         required: false
+    # SIGTERM → graceful shutdown (the app forces its own exit after 25s), SIGKILL after 30s.
+    # No `init: true` needed: the image already runs tini as PID 1 (both would nest two inits).
     stop_grace_period: 30s
     logging:
       driver: json-file
