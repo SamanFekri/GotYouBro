@@ -84,7 +84,13 @@ async function main() {
     force.unref();
     let exitCode = 0;
     try {
-      bot?.stop(signal);
+      // Telegraf throws if the bot isn't polling (BOT_ENABLED=false, or launch failed); that must
+      // not skip the rest of the shutdown (in-flight deliveries, closing SQLite).
+      try {
+        if (bot && config.telegram.botEnabled) bot.stop(signal);
+      } catch (err) {
+        logger.warn({ err: (err as Error).message }, 'Telegram bot was not running');
+      }
       ctx.healthMonitor.stop();
       ctx.selfBackupScheduler.stop();
       ctx.limiter.stopSweeping();

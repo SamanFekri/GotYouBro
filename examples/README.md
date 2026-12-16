@@ -87,6 +87,9 @@ cd go && go run ./backup -name shop mysql mysql://root:secret@localhost:3306/sho
 | `--name <prefix>` | File name prefix. Default: the source type. Files are named `<prefix>-<UTC timestamp>.<ext>.gz`. |
 | `--part-size-mb <n>` | Size of each part. Default: **95% of the server's limit** for your token, read from `GET /api/v1/service`. |
 | `--keep` | Keep the local temporary files and print where they are. |
+| `--timeout <seconds>` | *(Node.js only)* Stop the dump tool if the dump takes longer. Default: no limit. |
+
+The Node.js client always stops and reaps the dump tool (`pg_dump`, `mysqldump`, …) before it exits, whether the backup succeeds, fails, times out or is interrupted with Ctrl-C / `SIGTERM` (exit code 130 / 143). Running it from cron? Wrap it in `flock -n /tmp/gotyoubro-backup.lock node backup.mjs …` so a slow run is never overlapped by the next one.
 
 ### How splitting works
 

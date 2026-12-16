@@ -30,7 +30,14 @@ describe.skipIf(process.platform === 'win32')('graceful shutdown', () => {
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  it.each(['SIGTERM', 'SIGINT'] as const)('exits cleanly on %s', async (signal) => {
+  // The bot token case starts Telegraf without launching it (BOT_ENABLED=false, Telegram unreachable):
+  // bot.stop() throws then, which used to abort the shutdown before SQLite was closed.
+  it.each([
+    ['SIGTERM', '', 'false'],
+    ['SIGINT', '', 'false'],
+    ['SIGTERM', '1:not-a-real-token', 'false'],
+    ['SIGTERM', '1:not-a-real-token', 'true'], // launch fails: Telegram is unreachable
+  ] as const)('exits cleanly on %s (bot token: %j, bot enabled: %s)', async (signal, botToken, botEnabled) => {
     const port = await freePort();
     const child = spawn(process.execPath, ['--import', tsxLoader, 'src/index.ts'], {
       cwd: SERVER_DIR,
@@ -41,7 +48,10 @@ describe.skipIf(process.platform === 'win32')('graceful shutdown', () => {
         HOST: '127.0.0.1',
         PORT: String(port),
         DATABASE_URL: `file:${path.join(dir, 'test.db')}`,
-        TELEGRAM_BOT_TOKEN: '',
+        TELEGRAM_BOT_TOKEN: botToken,
+        BOT_ENABLED: botEnabled,
+        // Unroutable, so the startup check fails fast without reaching the real Telegram API.
+        TELEGRAM_API_ROOT: 'http://127.0.0.1:9',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -62,5 +72,6 @@ describe.skipIf(process.platform === 'win32')('graceful shutdown', () => {
     expect(await exited, logs).toBe(0);
     expect(logs).toContain('"msg":"Shutting down"');
     expect(logs).toContain('"msg":"Shutdown complete"');
+    expect(logs).not.toContain('Shutdown failed');
   }, 30_000);
 });
