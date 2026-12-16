@@ -1,32 +1,48 @@
 # syntax=docker/dockerfile:1
 
-# ---------- Build: install everything, build the Web App (static) and the server (tsc) ----------
-FROM node:22-bookworm-slim AS build
+# Build stages: toolchain → deps → (server-build ‖ webapp-build), plus prod-deps for the runtime.
+# Each app builds in its own stage from only its own source, so editing one doesn't rebuild the
+# other, and dependencies are reinstalled only when a manifest or the lockfile changes.
+# Type-checking is not done here (tsc --noCheck emits identical JS): run `npm run typecheck` locally/CI.
+
+# ---------- Toolchain: only needed if a prebuilt better-sqlite3 binary is unavailable ----------
+FROM node:22-bookworm-slim AS toolchain
 WORKDIR /app
-# Toolchain only needed if a prebuilt better-sqlite3 binary is unavailable for the platform.
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
-  && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+  && apt-get update && apt-get install -y --no-install-recommends python3 make g++
+
+# ---------- All dependencies (dev included) for building; manifests only, never source ----------
+FROM toolchain AS deps
 COPY package.json package-lock.json ./
 COPY server/package.json server/
 COPY webapp/package.json webapp/
-RUN npm ci
-COPY server server
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
+
+# ---------- Server: TypeScript → JavaScript (no type-check) ----------
+FROM deps AS server-build
+WORKDIR /app/server
+COPY server/tsconfig.json server/tsconfig.build.json ./
+COPY server/src ./src
+RUN npx --no-install tsc -p tsconfig.build.json --noCheck
+
+# ---------- Web App: static build ----------
+FROM deps AS webapp-build
 COPY webapp webapp
-RUN npm run build
+RUN npm run build -w webapp
 
 # ---------- Production dependencies for the server only ----------
 # The root manifest is narrowed to the server workspace so none of the Web App's
 # (build-time) dependencies end up in the runtime image; versions still come from the lockfile.
-FROM node:22-bookworm-slim AS prod-deps
-WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
-  && rm -rf /var/lib/apt/lists/*
+FROM toolchain AS prod-deps
 COPY package.json package-lock.json ./
 COPY server/package.json server/
-RUN node -e "const f='package.json',p=require('./'+f);p.workspaces=['server'];require('fs').writeFileSync(f,JSON.stringify(p))" \
+RUN --mount=type=cache,target=/root/.npm \
+    node -e "const f='package.json',p=require('./'+f);p.workspaces=['server'];require('fs').writeFileSync(f,JSON.stringify(p))" \
   && npm install --omit=dev --no-audit --no-fund \
-  && mkdir -p server/node_modules \
-  && npm cache clean --force
+  && mkdir -p server/node_modules
 
 # ---------- Runtime: Node.js + SQLite, nothing else ----------
 FROM node:22-bookworm-slim
@@ -44,10 +60,10 @@ WORKDIR /app
 
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=prod-deps /app/server/node_modules ./server/node_modules
-COPY --from=build /app/server/package.json ./server/package.json
-COPY --from=build /app/server/dist ./server/dist
-COPY --from=build /app/server/drizzle ./server/drizzle
-COPY --from=build /app/webapp/.output/public ./webapp/public
+COPY server/package.json ./server/package.json
+COPY server/drizzle ./server/drizzle
+COPY --from=server-build /app/server/dist ./server/dist
+COPY --from=webapp-build /app/webapp/.output/public ./webapp/public
 
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN mkdir -p /app/data && chown -R node:node /app/data

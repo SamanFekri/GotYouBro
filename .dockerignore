@@ -1,20 +1,43 @@
+# Dependencies (installed inside the image)
 **/node_modules
+
+# Build output and caches
 **/dist
 **/.output
 **/.nuxt
 **/.nitro
 **/.cache
 **/coverage
-data
+**/*.tsbuildinfo
+
+# VCS and editor/OS files
 .git
 .gitignore
-.env
-.env.*
-!.env.example
-*.log
-.DS_Store
 .vscode
 .idea
+.claude
+**/.DS_Store
+
+# Logs
+**/*.log
+**/logs
+
+# Local data and secrets
+data
+telegram-bot-api-data
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/.env
+**/.env.*
+!.env.example
+
+# Not needed to build or run the image
 Dockerfile
 docker-compose.yml
-telegram-bot-api-data
+examples
+docs
+umlflow
+.umlflow
+graphify-out
