@@ -11,6 +11,7 @@ import { HealthService } from './services/health.service.js';
 import { MonitorsService } from './services/monitors.service.js';
 import type { BackupDestinationProvider, NotificationProvider } from './services/providers.js';
 import { ServicesService } from './services/services.service.js';
+import { DatabaseRestoreService } from './services/database-restore.service.js';
 import { SelfBackupService } from './services/self-backup.service.js';
 import { SettingsService } from './services/settings.service.js';
 import { StatsService } from './services/stats.service.js';
@@ -55,6 +56,7 @@ export function createContext(deps: ContextDeps) {
   const healthMonitor = new HealthMonitor(health, config.healthCheckIntervalSeconds, logger.child({ module: 'monitor' }));
   const selfBackup = new SelfBackupService(db, config, settings, telegram, logger.child({ module: 'self-backup' }), deps.now);
   const selfBackupScheduler = new SelfBackupScheduler(selfBackup, logger.child({ module: 'self-backup' }));
+  const databaseRestore = new DatabaseRestoreService(db, config, settings, selfBackup, backupQueue, logger.child({ module: 'restore' }), deps.now);
 
   return {
     config,
@@ -78,6 +80,7 @@ export function createContext(deps: ContextDeps) {
     healthMonitor,
     selfBackup,
     selfBackupScheduler,
+    databaseRestore,
   };
 }
 

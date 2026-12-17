@@ -15,6 +15,7 @@ interface SystemStats {
 
 const api = useApi();
 const toast = useToast();
+const telegram = useTelegram();
 const { data: stats, loading, error } = useLoader(() => api.get<SystemStats>('/admin/stats'));
 
 const limits = reactive<DefaultLimits>({ apiRateLimit: '', backupRateLimit: '', heartbeatRateLimit: '', serviceCreateRateLimit: '', maxBackupSizeMb: 0, maxServicesPerUser: 0, maxMonitorsPerService: 0 });
@@ -37,7 +38,10 @@ async function saveLimits() {
 
 interface SelfBackupStatus {
   enabled: boolean;
+  schedule: 'interval' | 'daily';
   intervalHours: number;
+  dailyTime: string;
+  timeZone: string;
   intervals: number[];
   recipientTelegramId: number | null;
   recipientName: string | null;
@@ -52,19 +56,47 @@ interface SelfBackupStatus {
 
 const intervalLabel = (h: number) => (h === 168 ? 'Every 7 days' : h === 24 ? 'Every day' : h === 1 ? 'Every hour' : `Every ${h} hours`);
 const selfBackup = ref<SelfBackupStatus>();
-const selfForm = reactive({ enabled: false, intervalHours: 24 });
+const deviceTimeZone = import.meta.client ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
+/** Every IANA zone the browser knows (the server validates the choice too). */
+const timeZones = computed(() => {
+  const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+  return [...new Set(['UTC', deviceTimeZone, selfForm.timeZone, ...zones])];
+});
+const selfForm = reactive({ enabled: false, schedule: 'daily' as 'interval' | 'daily', intervalHours: 24, dailyTime: '03:00', timeZone: deviceTimeZone });
 const selfBusy = ref(false);
 function applySelfBackup(s: SelfBackupStatus) {
   selfBackup.value = s;
   selfForm.enabled = s.enabled;
+  // Never configured → suggest a daily backup in this device's time zone.
+  selfForm.schedule = s.recipientTelegramId ? s.schedule : 'daily';
   selfForm.intervalHours = s.intervalHours;
+  selfForm.dailyTime = s.dailyTime;
+  selfForm.timeZone = s.schedule === 'daily' && s.recipientTelegramId ? s.timeZone : deviceTimeZone;
 }
+/** One <select> for both kinds: "daily" or an interval in hours. */
+const scheduleChoice = computed({
+  get: () => (selfForm.schedule === 'daily' ? 'daily' : String(selfForm.intervalHours)),
+  set: (v: string) => {
+    if (v === 'daily') {
+      selfForm.schedule = 'daily';
+    } else {
+      selfForm.schedule = 'interval';
+      selfForm.intervalHours = Number(v);
+    }
+  },
+});
 onMounted(async () => applySelfBackup(await api.get<SelfBackupStatus>('/admin/self-backup')));
 
 async function saveSelfBackup() {
   try {
     applySelfBackup(await api.put<SelfBackupStatus>('/admin/self-backup', { ...selfForm }));
-    toast.success(selfForm.enabled ? 'Database backups scheduled' : 'Database backup schedule saved (off)');
+    toast.success(
+      !selfForm.enabled
+        ? 'Database backup schedule saved (off)'
+        : selfForm.schedule === 'daily'
+          ? `Database backup scheduled every day at ${selfForm.dailyTime}`
+          : 'Database backups scheduled',
+    );
   } catch (err) {
     toast.error((err as Error).message);
   }
@@ -80,6 +112,51 @@ async function runSelfBackup() {
     applySelfBackup(await api.get<SelfBackupStatus>('/admin/self-backup'));
   } finally {
     selfBusy.value = false;
+  }
+}
+
+const downloading = ref(false);
+async function downloadBackup() {
+  downloading.value = true;
+  try {
+    const link = await api.post<{ url: string; filename: string }>('/admin/self-backup/download-link');
+    telegram.download(new URL(link.url, window.location.origin).href, link.filename);
+  } catch (err) {
+    toast.error((err as Error).message);
+  } finally {
+    downloading.value = false;
+  }
+}
+
+const restoreInput = ref<HTMLInputElement>();
+const restoreFile = ref<File>();
+const restoring = ref(false);
+function pickRestoreFile(event: Event) {
+  restoreFile.value = (event.target as HTMLInputElement).files?.[0];
+}
+async function restoreBackup() {
+  const file = restoreFile.value;
+  if (!file) return;
+  const ok = await telegram.confirm(
+    `Replace ALL GotYouBro data (users, services, tokens, settings) with “${file.name}”? Everything changed since that backup is lost. A copy of the current data is kept on the server.`,
+  );
+  if (!ok) return;
+  restoring.value = true;
+  try {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    const res = await api.upload<{ safetyCopy: string; rows: number }>('/admin/self-backup/restore', form, { confirm: 'true' });
+    telegram.haptic('success');
+    toast.success(`Restored ${res.rows} records. Previous data saved as ${res.safetyCopy}`);
+    restoreFile.value = undefined;
+    if (restoreInput.value) restoreInput.value.value = '';
+    // Everything changed underneath the app: start fresh (signs in again if needed).
+    setTimeout(() => window.location.reload(), 1500);
+  } catch (err) {
+    telegram.haptic('error');
+    toast.error((err as Error).message);
+  } finally {
+    restoring.value = false;
   }
 }
 
@@ -133,10 +210,24 @@ async function resetLimits() {
       <label class="switch">Send automatically <input v-model="selfForm.enabled" type="checkbox" /></label>
       <label class="field">
         <span>Schedule</span>
-        <select v-model.number="selfForm.intervalHours" class="input">
-          <option v-for="h in selfBackup?.intervals ?? [1, 6, 12, 24, 168]" :key="h" :value="h">{{ intervalLabel(h) }}</option>
+        <select v-model="scheduleChoice" class="input">
+          <option value="daily">Every day at a set time</option>
+          <option v-for="h in selfBackup?.intervals ?? [1, 6, 12, 24, 168]" :key="h" :value="String(h)">{{ intervalLabel(h) }}</option>
         </select>
       </label>
+      <template v-if="selfForm.schedule === 'daily'">
+        <label class="field">
+          <span>Time</span>
+          <input v-model="selfForm.dailyTime" class="input" type="time" required />
+        </label>
+        <label class="field">
+          <span>Time zone</span>
+          <select v-model="selfForm.timeZone" class="input">
+            <option v-for="tz in timeZones" :key="tz" :value="tz">{{ tz === deviceTimeZone ? `${tz} (this device)` : tz }}</option>
+          </select>
+        </label>
+        <div class="hint">Sent every day at {{ selfForm.dailyTime }} {{ selfForm.timeZone }} time.</div>
+      </template>
       <div v-if="selfBackup" class="hint">
         <div v-if="selfBackup.recipientName">Recipient: {{ selfBackup.recipientName }} <span class="muted">(whoever saves this form)</span></div>
         <div v-if="selfBackup.nextRunAt">Next: {{ formatDate(selfBackup.nextRunAt) }}</div>
@@ -157,6 +248,22 @@ async function resetLimits() {
       </div>
       <div v-if="!selfBackup?.recipientTelegramId" class="hint">Save the schedule once before using “Back up now”. Make sure you have started a chat with the bot.</div>
     </form>
+
+    <div class="section-label">Download &amp; restore</div>
+    <div class="card form">
+      <div class="hint">Download a backup of GotYouBro’s database to this device. It’s the same <code>.sqlite.gz</code> file the bot sends.</div>
+      <button type="button" class="btn secondary" :disabled="downloading" @click="downloadBackup">
+        {{ downloading ? 'Preparing…' : 'Download backup' }}
+      </button>
+      <div class="hint" style="margin-top: 8px">
+        Restore a backup (<code>.sqlite.gz</code> or <code>.sqlite</code>). This <b>replaces all data</b> with the data in the backup.
+        Backups from older GotYouBro versions are upgraded automatically. For a backup sent in parts, join the parts first.
+      </div>
+      <input ref="restoreInput" class="input" type="file" accept=".gz,.sqlite,.db,application/gzip,application/x-sqlite3" @change="pickRestoreFile" />
+      <button type="button" class="btn danger" :disabled="!restoreFile || restoring" @click="restoreBackup">
+        {{ restoring ? 'Restoring…' : 'Restore backup…' }}
+      </button>
+    </div>
 
     <div class="section-label">Default limits</div>
     <form class="card form" @submit.prevent="saveLimits">

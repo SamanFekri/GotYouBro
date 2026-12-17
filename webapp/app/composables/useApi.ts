@@ -47,6 +47,8 @@ export function useApi() {
     patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
     put: <T>(path: string, body: unknown) => request<T>('PUT', path, body),
     del: <T>(path: string) => request<T>('DELETE', path),
+    /** multipart/form-data upload (the browser sets the boundary). */
+    upload: <T>(path: string, form: FormData, query?: Record<string, unknown>) => request<T>('POST', path, form, query),
   };
 }
 

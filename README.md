@@ -292,7 +292,10 @@ The user whose Telegram ID matches `ADMIN_TELEGRAM_ID` is the **root admin**. Th
 
 ### Backing up GotYouBro itself
 
-GotYouBro can send a backup of its own database to you in Telegram. In **Admin panel → GotYouBro database backup**, turn on *Send automatically*, pick a schedule (every hour, 6 hours, 12 hours, day or 7 days) and press **Save schedule**. **Back up now** sends one immediately.
+GotYouBro can send a backup of its own database to you in Telegram. In **Admin panel → GotYouBro database backup**, turn on *Send automatically*, pick a schedule and press **Save schedule**. **Back up now** sends one immediately.
+
+- **Every day at a set time**: choose the time (e.g. `03:00`) and your time zone (this device's is preselected). Daylight saving time is handled. If GotYouBro was offline at that time, the backup is sent once as soon as it's back. *Back up now* doesn't move the daily time.
+- **Every hour, 6 hours, 12 hours, day or 7 days**, counted from the last backup.
 
 - Backups go to the private chat with the bot of the admin who last saved the schedule. Start a chat with the bot first.
 - The snapshot uses SQLite's online backup API, so it is consistent while GotYouBro keeps running. It is gzipped and sent as `gotyoubro-<UTC time>.sqlite.gz`. If it is larger than the Telegram file limit, it is split into `.partNNN` files.
@@ -300,7 +303,22 @@ GotYouBro can send a backup of its own database to you in Telegram. In **Admin p
 - If a backup fails, you get a Telegram message, and the admin panel shows the error.
 - The file contains **all** data: users, services, settings and token hashes (not the tokens themselves). Keep that chat private.
 
-To restore: stop GotYouBro, join the parts if there are several (`cat gotyoubro-….sqlite.gz.part* > gotyoubro.sqlite.gz`), then run `gunzip -c gotyoubro-….sqlite.gz > data/gotyoubro.db` and start it again.
+#### Download and restore
+
+In **Admin panel → Download & restore**:
+
+- **Download backup** saves a fresh `gotyoubro-<UTC time>.sqlite.gz` to your device (same format as the Telegram backups). In Telegram it uses the app's download prompt. The link it uses works for two minutes.
+- **Restore backup…** uploads a `.sqlite.gz` (or the `.sqlite` inside it) and **replaces all data** with it, without a restart:
+  - The file is checked first: it must be a valid, undamaged GotYouBro database. Anything else is refused and nothing changes.
+  - Backups from older GotYouBro versions are upgraded to the current schema. Backups from a newer version are refused: upgrade GotYouBro first.
+  - All tables are replaced in one transaction: if anything fails, the current data stays as it was.
+  - The data from before the restore is kept as `data/pre-restore-<time>.sqlite` (the newest 3 are kept). To undo a restore, restore that file.
+  - It waits for a quiet moment: it's refused while backups are being delivered or a database backup is running.
+  - Uploads are limited to the Telegram file size limit. For a backup sent in parts, join them first: `cat gotyoubro-….sqlite.gz.part* > gotyoubro.sqlite.gz`.
+
+API: `POST /api/v1/admin/self-backup/download-link`, then `GET` the returned URL; `POST /api/v1/admin/self-backup/restore?confirm=true` with the file as multipart field `file`.
+
+To restore by hand instead: stop GotYouBro, join the parts if there are several, run `gunzip -c gotyoubro-….sqlite.gz > data/gotyoubro.db` and start it again.
 
 ---
 

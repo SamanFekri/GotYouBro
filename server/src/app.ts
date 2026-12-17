@@ -9,7 +9,7 @@ import fastifyStatic from '@fastify/static';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
-import { adminRoutes } from './api/v1/admin/routes.js';
+import { adminRoutes, selfBackupDownloadRoutes } from './api/v1/admin/routes.js';
 import { webappRoutes } from './api/v1/app/routes.js';
 import { backupRoutes } from './api/v1/backups/routes.js';
 import { heartbeatRoutes } from './api/v1/health/routes.js';
@@ -100,6 +100,7 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       await v1.register(serviceInfoRoutes, { ctx });
       await v1.register(webappRoutes, { ctx, prefix: '/app' });
       await v1.register(adminRoutes, { ctx, prefix: '/admin' });
+      await v1.register(selfBackupDownloadRoutes, { ctx, prefix: '/self-backup' });
     },
     { prefix: '/api/v1' },
   );

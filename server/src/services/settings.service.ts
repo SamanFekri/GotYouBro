@@ -78,6 +78,11 @@ export class SettingsService {
       .run();
   }
 
+  /** Forget cached values, e.g. after the database was restored from a backup. */
+  clearCache(): void {
+    this.cached = undefined;
+  }
+
   resetDefaultLimits(): DefaultLimits {
     this.db.delete(settings).where(eq(settings.key, LIMITS_KEY)).run();
     this.cached = undefined;

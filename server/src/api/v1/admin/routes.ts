@@ -1,10 +1,15 @@
+import { createReadStream, createWriteStream } from 'node:fs';
+import fs from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { currentUser, requireAdmin } from '../../../auth/webapp-auth.js';
 import type { AppContext } from '../../../context.js';
 import { BACKUP_STATUSES, SERVICE_STATUSES } from '../../../database/schema.js';
 import { AppError } from '../../../lib/errors.js';
+import { resolveInside } from '../../../lib/filenames.js';
 import { idParam, ok, pagination, parse } from '../../../lib/http.js';
+import { newId } from '../../../lib/ids.js';
 import { isValidRateLimit } from '../../../rate-limit/rate-limit.js';
 import { defaultLimitsSchema } from '../../../services/settings.service.js';
 import { selfBackupConfigSchema } from '../../../services/self-backup.service.js';
@@ -204,8 +209,78 @@ export async function adminRoutes(app: FastifyInstance, { ctx }: { ctx: AppConte
     return ok(reply, ctx.selfBackup.status());
   });
 
+  /**
+   * A two-minute link that downloads a fresh `.sqlite.gz` snapshot. A link (rather than this request
+   * returning the file) lets Telegram's native downloader and plain browser links fetch it.
+   */
+  app.post('/self-backup/download-link', async (request, reply) => {
+    const actor = currentUser(request);
+    const { token, expiresAt } = ctx.selfBackup.createDownloadLink();
+    ctx.audit.log({ actorUserId: actor.id, action: 'self-backup.download', ip: request.ip });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    return ok(reply, { url: `/api/v1/self-backup/download/${token}`, filename: `gotyoubro-${stamp}.sqlite.gz`, expiresAt });
+  });
+
+  /**
+   * Replace ALL data with an uploaded database backup (`.sqlite.gz`, or the `.sqlite` inside it).
+   * Requires `?confirm=true`. The previous data is kept as a pre-restore copy in the data folder.
+   */
+  app.post('/self-backup/restore', async (request, reply) => {
+    parse(z.object({ confirm: z.literal('true', { error: 'Add ?confirm=true: a restore replaces all data' }) }), request.query);
+    if (!request.isMultipart()) throw new AppError('UNSUPPORTED_MEDIA_TYPE', 'Upload the backup as multipart/form-data in a "file" field');
+    const actor = currentUser(request);
+
+    await fs.mkdir(ctx.config.tmpDir, { recursive: true });
+    const upload = resolveInside(ctx.config.tmpDir, `restore-${newId(24)}.upload`);
+    try {
+      const part = await request.file();
+      if (!part) throw new AppError('VALIDATION_ERROR', 'No file uploaded');
+      await pipeline(part.file, createWriteStream(upload, { flags: 'wx', mode: 0o600 }));
+      if (part.file.truncated) throw new AppError('FILE_TOO_LARGE', 'The backup file is too large to upload');
+    } catch (err) {
+      await fs.rm(upload, { force: true }).catch(() => undefined);
+      if ((err as { code?: string }).code === 'FST_REQ_FILE_TOO_LARGE') throw new AppError('FILE_TOO_LARGE', 'The backup file is too large to upload');
+      throw err;
+    }
+
+    const result = await ctx.databaseRestore.restore(upload); // deletes the upload
+    // The restored data may not contain the admin who did this: then the entry has no actor id.
+    ctx.audit.log({
+      actorUserId: ctx.users.getById(actor.id) ? actor.id : null,
+      action: 'self-backup.restore',
+      metadata: { telegramId: actor.telegramId, safetyCopy: result.safetyCopy, rows: result.rows },
+      ip: request.ip,
+    });
+    return ok(reply, result);
+  });
+
   app.get('/audit-logs', async (request, reply) => {
     const query = parse(pagination, request.query);
     return ok(reply, ctx.audit.list(query.limit, query.offset));
+  });
+}
+
+/**
+ * GET /api/v1/self-backup/download/:token: streams a fresh snapshot for a link made by
+ * POST /admin/self-backup/download-link. The unguessable, two-minute token is the authorisation,
+ * so it works without an Authorization header (Telegram's downloader, a plain link).
+ */
+export async function selfBackupDownloadRoutes(app: FastifyInstance, { ctx }: { ctx: AppContext }) {
+  app.get('/download/:token', async (request, reply) => {
+    const { token } = parse(z.object({ token: z.string().regex(/^[\w-]{16,64}$/) }), request.params);
+    if (!ctx.selfBackup.isValidDownloadToken(token)) throw new AppError('NOT_FOUND', 'This download link has expired: create a new one');
+    if (ctx.databaseRestore.isRestoring) throw new AppError('CONFLICT', 'A restore is in progress: try again in a moment');
+
+    const snapshot = await ctx.selfBackup.createSnapshot();
+    reply.raw.once('close', () => void snapshot.cleanup());
+    return reply
+      .header('Content-Type', 'application/gzip')
+      .header('Content-Length', snapshot.size)
+      .header('Content-Disposition', `attachment; filename="${snapshot.filename}"`)
+      .header('Cache-Control', 'no-store')
+      // Telegram Web's downloadFile fetches the file from its own origin.
+      .header('Access-Control-Allow-Origin', 'https://web.telegram.org')
+      .header('Cross-Origin-Resource-Policy', 'cross-origin')
+      .send(createReadStream(snapshot.path));
   });
 }
